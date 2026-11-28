@@ -503,7 +503,7 @@
     panelClosed = false;
   }
 
-  async function runHighlight() {
+  async function runHighlight({ auto = false } = {}) {
     const version = ++scanVersion;
     const [groups, { panelTransparency, extensionEnabled }] = await Promise.all([
       getStoredSettings(),
@@ -519,7 +519,11 @@
       return;
     }
     const button = createFloatingButton();
-    reopenPanelForScan(button);
+    if (auto && panelClosed) {
+      button.style.setProperty("display", "none", "important");
+    } else {
+      reopenPanelForScan(button);
+    }
     applyPanelTransparency(button, panelTransparency);
     const wordColors = new Map();
     groups.forEach(({ words, color }) => {
@@ -537,6 +541,7 @@
     if (!words.length) {
       button.dataset.status = "empty";
       setButtonLabel(button, "No words set");
+      discardOwnMutations();
       return;
     }
 
@@ -549,10 +554,52 @@
     button.dataset.status = totalMatches ? "done" : "empty";
     setButtonLabel(button, totalMatches ? `${totalMatches} highlighted` : "No matches");
     updateKeywordSummary(button, wordColors);
-    if (totalMatches) {
+    if (totalMatches && !auto) {
       const firstColor = [...colorSearches].find(([, search]) => search.matches.length)?.[0];
       goToHighlight("next", firstColor);
     }
+    discardOwnMutations();
+  }
+
+  // Re-scan when the page changes after our scan (SPA hydration, late-loaded content).
+  const OBSERVE_DELAY_MS = 500;
+  let observer = null;
+  let observeTimer = null;
+
+  function discardOwnMutations() {
+    observer?.takeRecords();
+  }
+
+  function isOurNode(node) {
+    const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    return Boolean(element?.closest(`#${BUTTON_ID}, #${STYLE_ID}, .${HIGHLIGHT_CLASS}`));
+  }
+
+  function touchesOurNodes(node) {
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    return isOurNode(node) || Boolean(node.querySelector(`#${BUTTON_ID}, #${STYLE_ID}, .${HIGHLIGHT_CLASS}`));
+  }
+
+  function isRelevantMutation(record) {
+    if (isOurNode(record.target)) return false;
+    for (const node of record.removedNodes) {
+      if (touchesOurNodes(node)) return true;
+    }
+    for (const node of record.addedNodes) {
+      if (isOurNode(node)) continue;
+      if (node.nodeType === Node.ELEMENT_NODE) return true;
+      if (node.nodeType === Node.TEXT_NODE && node.nodeValue?.trim()) return true;
+    }
+    return false;
+  }
+
+  function startObserver() {
+    observer = new MutationObserver((records) => {
+      if (!records.some(isRelevantMutation)) return;
+      clearTimeout(observeTimer);
+      observeTimer = setTimeout(() => runHighlight({ auto: true }), OBSERVE_DELAY_MS);
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
   }
 
   chrome.runtime.onMessage.addListener((message) => {
@@ -576,5 +623,5 @@
     if (button) snapButtonToMargin(button);
   });
 
-  runHighlight();
+  runHighlight().finally(startObserver);
 })();
